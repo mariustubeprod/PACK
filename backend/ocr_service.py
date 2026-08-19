@@ -245,26 +245,48 @@ def _whitelist_time_text(text: str) -> str:
     return t
 
 
-def parse_timestamp(text: str):
-    """
-    Parse a noisy OCR string into a running time.
-    Returns dict {"time": "HH:MM:SS", "seconds": int} or None if no time found.
-    """
-    cleaned = _whitelist_time_text(text)
-    if not cleaned:
-        return None
+# Loose time-like candidate: digits + digit-confusable letters, colon-confusable seps.
+_TIME_CANDIDATE_RE = re.compile(
+    r"[0-9OoDQIlZzSsGbBTgq|!]{1,3}[:;.,][0-9OoDQIlZzSsGbBTgq|!]{2}"
+    r"(?:[:;.,][0-9OoDQIlZzSsGbBTgq|!]{2})?"
+)
 
+
+def _match_clean_time(cleaned):
     m = _TIME_HMS_RE.search(cleaned)
     if m:
         h, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
         return {"time": f"{h:02d}:{mm:02d}:{ss:02d}", "seconds": _time_to_seconds(h, mm, ss)}
-
     m = _TIME_HM_RE.search(cleaned)
     if m:
         h, mm = int(m.group(1)), int(m.group(2))
         return {"time": f"{h:02d}:{mm:02d}:00", "seconds": _time_to_seconds(h, mm, 0)}
-
     return None
+
+
+def parse_timestamp(text: str):
+    """
+    Parse a running time out of a possibly noisy OCR string.
+    Strategy (so label words never corrupt the number):
+      1. strict regex on the RAW text (HMI digits are usually already clean),
+      2. else isolate time-like candidates and whitelist-clean ONLY those,
+      3. else whitelist-clean the whole string as a last resort.
+    Returns {"time": "HH:MM:SS", "seconds": int} or None.
+    """
+    if not text:
+        return None
+    raw = str(text)
+
+    hit = _match_clean_time(raw)
+    if hit:
+        return hit
+
+    for cand in _TIME_CANDIDATE_RE.findall(raw):
+        hit = _match_clean_time(_whitelist_time_text(cand))
+        if hit:
+            return hit
+
+    return _match_clean_time(_whitelist_time_text(raw))
 
 
 def extract_timestamps(image_bytes: bytes):
@@ -297,3 +319,156 @@ def extract_timestamps(image_bytes: bytes):
         })
     results.sort(key=lambda r: (r["cy"], r["cx"]))
     return results
+
+
+# ============================================================================
+# HMI ONE-SHOT READER — read ALL fields from a single HMI photo.
+# The operator only types the equipment name; uptime, downtime, failures and
+# consumables (Tools/Bands) are read straight off the screen. Runs a SINGLE OCR
+# pass (Pi-friendly) and reuses the existing structured parser.
+# ============================================================================
+
+# Keyword synonyms (RO + EN), matched against the normalized label text.
+# NOTE: downtime keys are time-qualified ("timp...") so "Nr Opriri" (a stop COUNT)
+# is classified as a failure, while "Timp Oprire" (stop TIME) is downtime.
+_HMI_FIELD_KEYWORDS = {
+    "uptime":   ["uptime", "runtime", "running", "workingtime",
+                 "timpfunctionare", "timpfunc", "functionare",
+                 "timpdelucru", "timpproductie", "productie"],
+    "downtime": ["downtime", "stoptime", "timpoprire", "timpopriri", "timpstop",
+                 "timpstationare", "stationare", "timpnefunctionare", "nefunctionare"],
+    "failures": ["failures", "faults", "defecte", "avarii", "erori", "stops",
+                 "opriri", "oprire", "nropriri", "numaropriri", "nrdefecte",
+                 "nrstop", "nrerori", "numaropr"],
+    "tools":    ["tools", "scule", "unelte", "cutit", "cutite", "cutter"],
+    "bands":    ["bands", "band", "benzi", "banda", "curea", "curele", "belt", "belts"],
+}
+
+# Digit -> most likely letter, used only for fuzzy LABEL keyword matching.
+_LABEL_DIGIT_TO_ALPHA = str.maketrans({
+    "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
+    "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
+})
+
+
+def _match_hmi_field(text: str):
+    # OCR often reads letters as digits on 7-seg-like HMI fonts (O->0, I->1, S->5...).
+    # Match keywords against BOTH the normalized label and a digit->letter variant.
+    base = _normalize_name(text)
+    alpha = base.translate(_LABEL_DIGIT_TO_ALPHA)
+    for field, keys in _HMI_FIELD_KEYWORDS.items():
+        for k in keys:
+            if k in base or k in alpha:
+                return field
+    return None
+
+
+def _extract_int(text):
+    m = re.search(r"-?\d+", str(text).replace(" ", ""))
+    return int(m.group()) if m else None
+
+
+def _value_for_field(field, label_det, dets):
+    """Get the value for a matched label: from the same OCR box, else the box to the right."""
+    is_time = field in ("uptime", "downtime")
+    txt = label_det["text"]
+
+    if is_time:
+        ts = parse_timestamp(txt)
+        if ts:
+            return ts["time"]
+    else:
+        ints = re.findall(r"-?\d+", txt.replace(" ", ""))
+        if ints:
+            return int(ints[-1])  # value usually trails the label
+
+    # Value lives in a separate box on the same row, to the right of the label.
+    row_tol = max(label_det.get("h", 12), 12) * 1.3
+    neigh = [d for d in dets if d is not label_det
+             and abs(d["cy"] - label_det["cy"]) <= row_tol
+             and d["cx"] >= label_det["cx"]]
+    neigh.sort(key=lambda d: d["cx"])
+    for d in neigh:
+        if is_time:
+            ts = parse_timestamp(d["text"])
+            if ts:
+                return ts["time"]
+        else:
+            n = _extract_int(d["text"])
+            if n is not None:
+                return n
+    return None
+
+
+def extract_hmi_report(image_bytes: bytes) -> dict:
+    """
+    Read every needed field from one HMI photo in a single OCR pass, so the
+    operator only types the equipment name. Returns:
+        {
+          "uptime": "HH:MM:SS" | "",
+          "downtime": "HH:MM:SS" | "",
+          "failures": int,
+          "consumables": [{"name":"Tools","value":".."},{"name":"Bands","value":".."}],
+          "timestamps": [{raw,time,seconds,cx,cy}...],
+          "fields": [{field,label,value}...]   # what was matched, for review
+        }
+    """
+    dets = _raw_detections(image_bytes)
+
+    report = {
+        "uptime": "",
+        "downtime": "",
+        "failures": 0,
+        "consumables": [],
+        "timestamps": [],
+        "fields": [],
+    }
+
+    matched = {}
+    for d in dets:
+        field = _match_hmi_field(d["text"])
+        if not field or field in matched:
+            continue
+        val = _value_for_field(field, d, dets)
+        if val is None:
+            continue
+        matched[field] = val
+        report["fields"].append({"field": field, "label": d["text"], "value": val})
+
+    if "uptime" in matched:
+        report["uptime"] = matched["uptime"]
+    if "downtime" in matched:
+        report["downtime"] = matched["downtime"]
+    if "failures" in matched:
+        try:
+            report["failures"] = int(matched["failures"])
+        except (TypeError, ValueError):
+            report["failures"] = 0
+    if "tools" in matched:
+        report["consumables"].append({"name": "Tools", "value": str(matched["tools"])})
+    if "bands" in matched:
+        report["consumables"].append({"name": "Bands", "value": str(matched["bands"])})
+
+    # Every timestamp on the screen (from the SAME detections — no second OCR pass).
+    seen = set()
+    for d in dets:
+        ts = parse_timestamp(d["text"])
+        if not ts:
+            continue
+        key = (ts["time"], round(d["cx"]), round(d["cy"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        report["timestamps"].append({
+            "raw": d["text"], "time": ts["time"], "seconds": ts["seconds"],
+            "cx": d["cx"], "cy": d["cy"],
+        })
+    report["timestamps"].sort(key=lambda r: (r["cy"], r["cx"]))
+
+    # Positional fallback if the time labels were not matched.
+    if not report["uptime"] and report["timestamps"]:
+        report["uptime"] = report["timestamps"][0]["time"]
+    if not report["downtime"] and len(report["timestamps"]) > 1:
+        report["downtime"] = report["timestamps"][1]["time"]
+
+    return report

@@ -18,7 +18,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 
 from auth import auth_router, init_auth, seed_admin, get_current_user, hash_password
-from ocr_service import run_ocr_on_bytes, run_ocr_structured, compare_parameters, extract_timestamps, parse_timestamp
+from ocr_service import run_ocr_on_bytes, run_ocr_structured, compare_parameters, extract_timestamps, parse_timestamp, extract_hmi_report
 from equipment_service import compute_metrics, build_masterfile, to_seconds
 
 mongo_url = os.environ["MONGO_URL"]
@@ -559,6 +559,38 @@ async def ocr_timestamps(file: UploadFile = File(...), user: dict = Depends(get_
         logger.exception("Timestamp OCR failed")
         raise HTTPException(status_code=500, detail=f"OCR failed: {str(e)}")
     return {"timestamps": timestamps, "count": len(timestamps)}
+
+
+# ---------- STEP 1b: One-shot HMI reader (auto-fill everything from a photo) ----------
+@api_router.post("/equipment/analyze")
+async def analyze_hmi(
+    file: UploadFile = File(...),
+    equipment_name: str = Form(""),
+    equipment_id: str = Form(""),
+    user: dict = Depends(get_current_user),
+):
+    image_bytes = await file.read()
+    try:
+        report = extract_hmi_report(image_bytes)
+    except Exception as e:
+        logger.exception("HMI analyze failed")
+        raise HTTPException(status_code=500, detail=f"OCR failed: {str(e)}")
+    metrics = compute_metrics(
+        report["uptime"] or "00:00:00",
+        report["downtime"] or "00:00:00",
+        report["failures"],
+    )
+    return {
+        "equipment_id": equipment_id,
+        "equipment_name": equipment_name,
+        "uptime": report["uptime"],
+        "downtime": report["downtime"],
+        "failures": report["failures"],
+        "consumables": report["consumables"],
+        "timestamps": report["timestamps"],
+        "fields": report["fields"],
+        "metrics": metrics,
+    }
 
 
 # ---------- STEP 2: Equipment readings + computed metrics ----------

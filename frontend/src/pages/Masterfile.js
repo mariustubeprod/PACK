@@ -49,18 +49,25 @@ export default function Masterfile() {
     try {
       const fd = new FormData();
       fd.append("file", file);
-      const { data } = await api.post("/ocr/timestamps", fd, {
+      fd.append("equipment_name", form.equipment_name);
+      fd.append("equipment_id", form.equipment_id);
+      const { data } = await api.post("/equipment/analyze", fd, {
         headers: { "Content-Type": "multipart/form-data" },
       });
       setTimestamps(data.timestamps || []);
-      if ((data.timestamps || []).length) {
-        setForm((f) => ({ ...f, uptime: data.timestamps[0].time }));
-        toast.success(`${data.count} timestamp(s) detected`);
-      } else {
-        toast.message("No timestamp found in the image");
-      }
+      const tools = (data.consumables || []).find((c) => c.name === "Tools");
+      const bands = (data.consumables || []).find((c) => c.name === "Bands");
+      setForm((f) => ({
+        ...f,
+        uptime: data.uptime || f.uptime,
+        downtime: data.downtime || f.downtime,
+        failures: data.failures ?? f.failures,
+        tools: tools ? tools.value : f.tools,
+        bands: bands ? bands.value : f.bands,
+      }));
+      toast.success(`HMI read — status ${data.metrics?.status || "?"}. Review & save.`);
     } catch {
-      toast.error("OCR failed");
+      toast.error("Could not read the HMI screen");
     } finally {
       setOcrLoading(false);
       e.target.value = "";
@@ -158,10 +165,14 @@ export default function Masterfile() {
             <Plus className="h-4 w-4 text-primary" /> New reading
           </h2>
 
-          <div className="border border-dashed border-border p-4 space-y-3">
-            <Label className="text-xs uppercase tracking-widest text-muted-foreground font-mono">
-              Read timestamp from HMI photo
+          <div className="border border-dashed border-primary/40 p-4 space-y-3 bg-primary/5">
+            <Label className="text-xs uppercase tracking-widest text-primary font-mono">
+              1 · Read the whole HMI screen from a photo
             </Label>
+            <p className="text-[11px] text-muted-foreground -mt-1">
+              Type the equipment name/ID below, then upload the HMI photo — uptime, downtime,
+              failures and consumables are filled automatically.
+            </p>
             <input
               data-testid="ocr-file-input"
               type="file"
@@ -171,7 +182,7 @@ export default function Masterfile() {
             />
             {ocrLoading && (
               <div className="flex items-center gap-2 text-sm text-primary">
-                <Loader2 className="h-4 w-4 animate-spin" /> Running OCR…
+                <Loader2 className="h-4 w-4 animate-spin" /> Reading HMI screen…
               </div>
             )}
             {timestamps.length > 0 && (
