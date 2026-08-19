@@ -618,18 +618,42 @@ async def verify_page_photo(page_id: str, file: UploadFile = File(...),
         logger.exception("Page-name OCR failed")
         raise HTTPException(status_code=500, detail=f"OCR failed: {str(e)}")
 
+    recipe = await db.recipes.find_one({"id": page["recipe_id"]}, {"_id": 0})
+    expected_recipe = recipe["name"] if recipe else ""
+    detected_recipe = info.get("recipe", "")
+
     detected = info.get("page_name", "")
     expected = page["name"]
     if detected and _normalize_name(detected) != _normalize_name(expected):
         return {
             "match": False,
+            "reason": "page",
             "detected_page": detected,
             "expected_page": expected,
+            "detected_recipe": detected_recipe,
+            "expected_recipe": expected_recipe,
             "path": info.get("path", []),
-            "recipe": info.get("recipe", ""),
             "message": (f"Wrong page on the equipment: the photo shows '{detected}', "
                         f"but you are verifying '{expected}'. Please switch the equipment "
                         f"to the '{expected}' page and take the photo again."),
+        }
+
+    # Recipe name must correspond, CASE-SENSITIVE (only OCR's dropped spaces are tolerated).
+    def _cs(v):
+        return "".join((v or "").split())
+
+    if detected_recipe and expected_recipe and _cs(detected_recipe) != _cs(expected_recipe):
+        return {
+            "match": False,
+            "reason": "recipe",
+            "detected_page": detected,
+            "expected_page": expected,
+            "detected_recipe": detected_recipe,
+            "expected_recipe": expected_recipe,
+            "path": info.get("path", []),
+            "message": (f"Wrong recipe on the equipment: the photo shows recipe "
+                        f"'{detected_recipe}', but you are verifying recipe "
+                        f"'{expected_recipe}'. Load the correct recipe (case-sensitive) and retry."),
         }
 
     try:
@@ -641,7 +665,9 @@ async def verify_page_photo(page_id: str, file: UploadFile = File(...),
     outcome["match"] = True
     outcome["detected_page"] = detected
     outcome["expected_page"] = expected
-    outcome["recipe"] = info.get("recipe", "")
+    outcome["detected_recipe"] = detected_recipe
+    outcome["expected_recipe"] = expected_recipe
+    outcome["recipe"] = detected_recipe
     return outcome
 
 

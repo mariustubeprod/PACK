@@ -249,12 +249,21 @@ export default function VerifyPage() {
             </div>
           ) : result.match === false ? (
             <div data-testid="wrong-page-warning" className="border border-amber-400/50 bg-amber-400/10 p-6 space-y-3">
-              <div className="text-amber-400 font-bold uppercase tracking-widest text-xs">Wrong page on equipment</div>
-              <p className="text-sm text-foreground">{result.message}</p>
-              <div className="font-mono text-xs text-muted-foreground">
-                detected: <span className="text-amber-400">{result.detected_page || "—"}</span>
-                {"  ·  "}expected: <span className="text-foreground">{result.expected_page}</span>
+              <div className="text-amber-400 font-bold uppercase tracking-widest text-xs">
+                {result.reason === "recipe" ? "Wrong recipe loaded" : "Wrong page on equipment"}
               </div>
+              <p className="text-sm text-foreground">{result.message}</p>
+              {result.reason === "recipe" ? (
+                <div className="font-mono text-xs text-muted-foreground">
+                  detected recipe: <span className="text-amber-400">{result.detected_recipe || "—"}</span>
+                  {"  ·  "}expected: <span className="text-foreground">{result.expected_recipe}</span>
+                </div>
+              ) : (
+                <div className="font-mono text-xs text-muted-foreground">
+                  detected page: <span className="text-amber-400">{result.detected_page || "—"}</span>
+                  {"  ·  "}expected: <span className="text-foreground">{result.expected_page}</span>
+                </div>
+              )}
               {result.path?.length > 0 && (
                 <div className="font-mono text-[11px] text-muted-foreground">path: {result.path.join(" › ")}</div>
               )}
