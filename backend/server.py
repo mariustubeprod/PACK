@@ -546,6 +546,9 @@ class EquipmentReadingCreate(BaseModel):
     uptime: str = "00:00:00"
     downtime: str = "00:00:00"
     failures: int = 0
+    mtbf: Optional[str] = ""
+    mttr: Optional[str] = ""
+    efficiency: Optional[float] = None
     consumables: List[ConsumableItem] = []
 
 
@@ -579,12 +582,18 @@ async def analyze_hmi(
         report["uptime"] or "00:00:00",
         report["downtime"] or "00:00:00",
         report["failures"],
+        mtbf=report["mtbf"],
+        mttr=report["mttr"],
+        efficiency=report["efficiency"],
     )
     return {
         "equipment_id": equipment_id,
         "equipment_name": equipment_name,
         "uptime": report["uptime"],
         "downtime": report["downtime"],
+        "mtbf": report["mtbf"],
+        "mttr": report["mttr"],
+        "efficiency": report["efficiency"],
         "failures": report["failures"],
         "consumables": report["consumables"],
         "timestamps": report["timestamps"],
@@ -596,7 +605,10 @@ async def analyze_hmi(
 # ---------- STEP 2: Equipment readings + computed metrics ----------
 @api_router.post("/equipment/readings")
 async def create_equipment_reading(data: EquipmentReadingCreate, user: dict = Depends(get_current_user)):
-    metrics = compute_metrics(data.uptime, data.downtime, data.failures)
+    metrics = compute_metrics(
+        data.uptime, data.downtime, data.failures,
+        mtbf=data.mtbf, mttr=data.mttr, efficiency=data.efficiency,
+    )
     doc = {
         "id": new_id(),
         "equipment_id": data.equipment_id,

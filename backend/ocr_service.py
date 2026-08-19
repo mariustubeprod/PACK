@@ -332,14 +332,15 @@ def extract_timestamps(image_bytes: bytes):
 # NOTE: downtime keys are time-qualified ("timp...") so "Nr Opriri" (a stop COUNT)
 # is classified as a failure, while "Timp Oprire" (stop TIME) is downtime.
 _HMI_FIELD_KEYWORDS = {
-    "uptime":   ["uptime", "runtime", "running", "workingtime",
-                 "timpfunctionare", "timpfunc", "functionare",
-                 "timpdelucru", "timpproductie", "productie"],
+    "mtbf":     ["mtbf"],
+    "mttr":     ["mttr"],
+    "uptime":   ["durationrunning", "running", "uptime", "runtime", "workingtime",
+                 "timpfunctionare", "timpfunc", "functionare", "timpdelucru"],
+    "total":    ["lastreset", "durationlastreset", "sincereset", "timptotal"],
     "downtime": ["downtime", "stoptime", "timpoprire", "timpopriri", "timpstop",
-                 "timpstationare", "stationare", "timpnefunctionare", "nefunctionare"],
-    "failures": ["failures", "faults", "defecte", "avarii", "erori", "stops",
-                 "opriri", "oprire", "nropriri", "numaropriri", "nrdefecte",
-                 "nrstop", "nrerori", "numaropr"],
+                 "timpstationare", "timpnefunctionare", "nefunctionare"],
+    "failures": ["failures", "faults", "stops", "defecte", "avarii", "erori",
+                 "nropriri", "numaropriri", "nrdefecte", "nrstop", "nrerori"],
     "tools":    ["tools", "scule", "unelte", "cutit", "cutite", "cutter"],
     "bands":    ["bands", "band", "benzi", "banda", "curea", "curele", "belt", "belts"],
 }
@@ -368,88 +369,168 @@ def _extract_int(text):
     return int(m.group()) if m else None
 
 
-def _value_for_field(field, label_det, dets):
-    """Get the value for a matched label: from the same OCR box, else the box to the right."""
-    is_time = field in ("uptime", "downtime")
-    txt = label_det["text"]
+def _row_value_tokens(label_det, dets, max_gap=520, tol=16):
+    """OCR boxes on the same row as a label, to its right, within a cx window.
+    The cx window prevents grabbing values from the other half of a dense screen."""
+    lx, ly = label_det["cx"], label_det["cy"]
+    toks = [d for d in dets if d is not label_det
+            and lx < d["cx"] <= lx + max_gap
+            and abs(d["cy"] - ly) <= tol]
+    toks.sort(key=lambda d: d["cx"])
+    return toks
 
-    if is_time:
-        ts = parse_timestamp(txt)
-        if ts:
-            return ts["time"]
-    else:
-        ints = re.findall(r"-?\d+", txt.replace(" ", ""))
-        if ints:
-            return int(ints[-1])  # value usually trails the label
 
-    # Value lives in a separate box on the same row, to the right of the label.
-    row_tol = max(label_det.get("h", 12), 12) * 1.3
-    neigh = [d for d in dets if d is not label_det
-             and abs(d["cy"] - label_det["cy"]) <= row_tol
-             and d["cx"] >= label_det["cx"]]
-    neigh.sort(key=lambda d: d["cx"])
-    for d in neigh:
-        if is_time:
-            ts = parse_timestamp(d["text"])
+_PCT_RE = re.compile(r"^\d{1,3}([.,]\d+)?$")
+
+
+def _has_colon(txt):
+    return (":" in txt) or ("：" in txt)
+
+
+def _split_pct(tokens):
+    """Separate a trailing percentage/number column from the time tokens."""
+    if len(tokens) >= 2:
+        last = tokens[-1]["text"].strip()
+        if not _has_colon(last) and _PCT_RE.match(last) \
+                and any(_has_colon(t["text"]) for t in tokens[:-1]):
+            return tokens[:-1], float(last.replace(",", "."))
+    return tokens, None
+
+
+def _reconstruct_time(tokens):
+    """Rebuild HH:MM:SS from possibly-split OCR boxes (e.g. '12:47' + '：52')."""
+    for t in tokens:
+        if t["text"].count(":") + t["text"].count("：") >= 2:
+            ts = parse_timestamp(t["text"])
             if ts:
-                return ts["time"]
-        else:
-            n = _extract_int(d["text"])
-            if n is not None:
-                return n
-    return None
+                return ts
+    h = m = s = None
+    for t in tokens:
+        ints = re.findall(r"\d+", t["text"])
+        if not ints:
+            continue
+        if _has_colon(t["text"]) and len(ints) >= 2 and h is None:
+            h, m = int(ints[0]), int(ints[1])
+        elif h is not None and s is None:
+            s = int(ints[-1])
+    if h is not None:
+        s = (s or 0) % 100
+        return {"time": f"{h:02d}:{m:02d}:{s:02d}", "seconds": h * 3600 + m * 60 + s}
+    return parse_timestamp("".join(t["text"] for t in tokens))
+
+
+def _fmt_hhmmss(total):
+    total = int(max(total, 0))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def extract_hmi_report(image_bytes: bytes) -> dict:
     """
     Read every needed field from one HMI photo in a single OCR pass, so the
-    operator only types the equipment name. Returns:
+    operator only types the equipment name. Reads MTBF / MTTR / Running(uptime)+%
+    directly off the screen when present (e.g. BPA PanelView 'Statistics' page)
+    and falls back to deriving them otherwise.
+
+    Returns:
         {
-          "uptime": "HH:MM:SS" | "",
-          "downtime": "HH:MM:SS" | "",
-          "failures": int,
-          "consumables": [{"name":"Tools","value":".."},{"name":"Bands","value":".."}],
-          "timestamps": [{raw,time,seconds,cx,cy}...],
-          "fields": [{field,label,value}...]   # what was matched, for review
+          "uptime","downtime","mtbf","mttr": "HH:MM:SS" | "",
+          "efficiency": float | None,
+          "failures": int,                 # number of events, when shown
+          "consumables": [...],
+          "timestamps": [...],             # every time on the screen
+          "fields": [{field,label,value}]  # what was matched, for review
         }
     """
     dets = _raw_detections(image_bytes)
 
     report = {
-        "uptime": "",
-        "downtime": "",
-        "failures": 0,
-        "consumables": [],
-        "timestamps": [],
-        "fields": [],
+        "uptime": "", "downtime": "", "mtbf": "", "mttr": "",
+        "efficiency": None, "failures": 0,
+        "consumables": [], "timestamps": [], "fields": [],
     }
 
-    matched = {}
+    matched = set()
+    uptime_seconds = total_seconds = None
+    events_number = None
+
     for d in dets:
         field = _match_hmi_field(d["text"])
         if not field or field in matched:
             continue
-        val = _value_for_field(field, d, dets)
-        if val is None:
+        toks = _row_value_tokens(d, dets)
+        if not toks:
             continue
-        matched[field] = val
-        report["fields"].append({"field": field, "label": d["text"], "value": val})
+        time_toks, pct = _split_pct(toks)
 
-    if "uptime" in matched:
-        report["uptime"] = matched["uptime"]
-    if "downtime" in matched:
-        report["downtime"] = matched["downtime"]
-    if "failures" in matched:
-        try:
-            report["failures"] = int(matched["failures"])
-        except (TypeError, ValueError):
-            report["failures"] = 0
-    if "tools" in matched:
-        report["consumables"].append({"name": "Tools", "value": str(matched["tools"])})
-    if "bands" in matched:
-        report["consumables"].append({"name": "Bands", "value": str(matched["bands"])})
+        if field in ("mtbf", "mttr"):
+            ts = _reconstruct_time(time_toks)
+            if not ts:
+                continue
+            matched.add(field)
+            report[field] = ts["time"]
+            report["fields"].append({"field": field, "label": d["text"], "value": ts["time"]})
+            # number of events (≈ failures) trails the time in the same box: "0:18:43049"
+            for t in time_toks:
+                mm = re.search(r"\d{1,3}:\d{2}:\d{2}(\d{1,4})", t["text"])
+                if mm and events_number is None:
+                    events_number = int(mm.group(1))
 
-    # Every timestamp on the screen (from the SAME detections — no second OCR pass).
+        elif field == "uptime":
+            ts = _reconstruct_time(time_toks)
+            if not ts:
+                continue
+            matched.add(field)
+            report["uptime"] = ts["time"]
+            uptime_seconds = ts["seconds"]
+            if pct is not None:
+                report["efficiency"] = pct
+            report["fields"].append({"field": "uptime", "label": d["text"], "value": ts["time"]})
+
+        elif field == "total":
+            ts = _reconstruct_time(time_toks)
+            if not ts:
+                continue
+            matched.add(field)
+            total_seconds = ts["seconds"]
+            report["fields"].append({"field": "total", "label": d["text"], "value": ts["time"]})
+
+        elif field == "downtime":
+            ts = _reconstruct_time(time_toks)
+            if not ts:
+                continue
+            matched.add(field)
+            report["downtime"] = ts["time"]
+            report["fields"].append({"field": "downtime", "label": d["text"], "value": ts["time"]})
+
+        elif field in ("tools", "bands"):
+            val = next((_extract_int(t["text"]) for t in toks
+                        if _extract_int(t["text"]) is not None), None)
+            if val is None:
+                continue
+            matched.add(field)
+            report["consumables"].append(
+                {"name": "Tools" if field == "tools" else "Bands", "value": str(val)})
+            report["fields"].append({"field": field, "label": d["text"], "value": val})
+
+        elif field == "failures":
+            val = next((_extract_int(t["text"]) for t in toks
+                        if _extract_int(t["text"]) is not None), None)
+            if val is not None:
+                matched.add(field)
+                report["failures"] = val
+                report["fields"].append({"field": "failures", "label": d["text"], "value": val})
+
+    # Downtime fallback = total (since reset) - running uptime.
+    if not report["downtime"] and total_seconds is not None and uptime_seconds is not None:
+        report["downtime"] = _fmt_hhmmss(total_seconds - uptime_seconds)
+
+    # Failures fallback = number of events shown next to MTBF/MTTR.
+    if report["failures"] == 0 and events_number is not None:
+        report["failures"] = events_number
+
+    # All timestamps on the screen (from the SAME detections — no 2nd OCR pass).
     seen = set()
     for d in dets:
         ts = parse_timestamp(d["text"])
@@ -465,10 +546,10 @@ def extract_hmi_report(image_bytes: bytes) -> dict:
         })
     report["timestamps"].sort(key=lambda r: (r["cy"], r["cx"]))
 
-    # Positional fallback if the time labels were not matched.
-    if not report["uptime"] and report["timestamps"]:
+    # Positional fallback ONLY if no structured time was matched at all.
+    if not (report["uptime"] or report["mtbf"] or report["mttr"]) and report["timestamps"]:
         report["uptime"] = report["timestamps"][0]["time"]
-    if not report["downtime"] and len(report["timestamps"]) > 1:
-        report["downtime"] = report["timestamps"][1]["time"]
+        if len(report["timestamps"]) > 1:
+            report["downtime"] = report["timestamps"][1]["time"]
 
     return report

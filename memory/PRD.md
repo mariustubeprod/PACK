@@ -22,8 +22,16 @@ or the existing `compare_parameters`. Keep OCR lightweight.
   equipment (cols 1&2 metrics, cols 3&4 consumables Tools/Bands, cols 5&6 auto "OK"/"NOK" status).
 - Frontend Masterfile page: HMI photo upload → timestamps, reading form, KPI list, Excel export.
 
-## Validation thresholds (CONFIRM WITH USER)
-Default "OK" rule = efficiency ≥ 85% AND (failures==0 OR MTTR ≤ 30 min). In `equipment_service.DEFAULT_THRESHOLDS`.
+## Validation thresholds (CONFIRMED by user)
+"OK" requires ALL: MTTR ≤ 2 min, MTBF ≥ 45 min, Efficiency ≥ 70%.
+Set in `equipment_service.DEFAULT_THRESHOLDS` (max_mttr_seconds=120, min_mtbf_seconds=2700, min_efficiency=70).
+
+## HMI one-shot reader (real BPA / PanelView 'Statistics' screen)
+`ocr_service.extract_hmi_report` reads MTBF, MTTR, Running(uptime)+% directly off the screen
+(single OCR pass, cx-windowed row parsing, reconstructs split times like `12:47`+`：52`,
+digit→letter fuzzy label match). Downtime = Last reset − Running. Efficiency = Running %.
+`POST /api/equipment/analyze` returns the auto-filled reading + computed status.
+Operator only types the equipment name/ID; everything else is read from one photo.
 
 ## Backlog / next
 - P1: Apply the user's exact "OK" validation rule once provided.

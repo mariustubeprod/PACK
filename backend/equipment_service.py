@@ -23,8 +23,9 @@ from openpyxl.utils import get_column_letter
 # NOTE: adjust these to your exact rule once confirmed.
 # ---------------------------------------------------------------------------
 DEFAULT_THRESHOLDS = {
-    "min_efficiency": 85.0,      # % — record is OK only above this efficiency
-    "max_mttr_seconds": 1800,    # 30 min — repairs must be faster on average
+    "min_efficiency": 70.0,      # % — efficiency must be at least this
+    "min_mtbf_seconds": 2700,    # 45 min — Mean Time Between Failures at least this
+    "max_mttr_seconds": 120,     # 2 min  — Mean Time To Repair at most this
 }
 
 
@@ -77,30 +78,42 @@ def seconds_to_hhmmss(total_seconds) -> str:
 # ---------------------------------------------------------------------------
 # Metrics
 # ---------------------------------------------------------------------------
-def compute_metrics(uptime, downtime, failures, thresholds=None) -> dict:
+def compute_metrics(uptime, downtime, failures, mtbf=None, mttr=None,
+                    efficiency=None, thresholds=None) -> dict:
     """
     Convert uptime/downtime to timedelta and compute the KPIs.
-      MTBF = uptime / failures       (Mean Time Between Failures)
-      MTTR = downtime / failures     (Mean Time To Repair)
-      Efficiency = uptime / (uptime + downtime) * 100
+    MTBF, MTTR and Efficiency are used DIRECTLY when read from the HMI; otherwise
+    they are derived:
+      MTBF = uptime / failures,  MTTR = downtime / failures,
+      Efficiency = uptime / (uptime + downtime) * 100.
+    "OK" requires: efficiency >= min, MTBF >= min, MTTR <= max.
     """
     thresholds = thresholds or DEFAULT_THRESHOLDS
 
     uptime_seconds = to_seconds(uptime)
     downtime_seconds = to_seconds(downtime)
     failures = int(failures or 0)
-
-    uptime_td = timedelta(seconds=uptime_seconds)
-    downtime_td = timedelta(seconds=downtime_seconds)
     total_seconds = uptime_seconds + downtime_seconds
 
-    mtbf_seconds = (uptime_seconds / failures) if failures > 0 else 0.0
-    mttr_seconds = (downtime_seconds / failures) if failures > 0 else 0.0
-    efficiency = (uptime_seconds / total_seconds * 100.0) if total_seconds > 0 else 0.0
+    # Prefer values read straight off the screen.
+    if mtbf:
+        mtbf_seconds = to_seconds(mtbf)
+    else:
+        mtbf_seconds = (uptime_seconds / failures) if failures > 0 else 0.0
+    if mttr:
+        mttr_seconds = to_seconds(mttr)
+    else:
+        mttr_seconds = (downtime_seconds / failures) if failures > 0 else 0.0
+
+    if efficiency is not None and efficiency != "":
+        eff = float(efficiency)
+    else:
+        eff = (uptime_seconds / total_seconds * 100.0) if total_seconds > 0 else 0.0
 
     status_ok = (
-        efficiency >= thresholds["min_efficiency"]
-        and (failures == 0 or mttr_seconds <= thresholds["max_mttr_seconds"])
+        eff >= thresholds["min_efficiency"]
+        and mtbf_seconds >= thresholds["min_mtbf_seconds"]
+        and mttr_seconds <= thresholds["max_mttr_seconds"]
     )
 
     return {
@@ -110,10 +123,9 @@ def compute_metrics(uptime, downtime, failures, thresholds=None) -> dict:
         "total_seconds": total_seconds,
         "mtbf_seconds": round(mtbf_seconds, 2),
         "mttr_seconds": round(mttr_seconds, 2),
-        "efficiency": round(efficiency, 2),
-        # Human-readable HH:MM:SS mirrors of the timedelta values.
-        "uptime": seconds_to_hhmmss(uptime_td.total_seconds()),
-        "downtime": seconds_to_hhmmss(downtime_td.total_seconds()),
+        "efficiency": round(eff, 2),
+        "uptime": seconds_to_hhmmss(uptime_seconds),
+        "downtime": seconds_to_hhmmss(downtime_seconds),
         "mtbf": seconds_to_hhmmss(mtbf_seconds),
         "mttr": seconds_to_hhmmss(mttr_seconds),
         "status": "OK" if status_ok else "NOK",

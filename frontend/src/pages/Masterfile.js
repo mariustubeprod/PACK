@@ -10,9 +10,12 @@ import { Loader2, ScanLine, Download, Trash2, Plus, Gauge } from "lucide-react";
 const empty = {
   equipment_id: "",
   equipment_name: "",
-  uptime: "08:00:00",
-  downtime: "00:45:00",
-  failures: 3,
+  uptime: "",
+  downtime: "",
+  failures: 0,
+  mtbf: "",
+  mttr: "",
+  efficiency: "",
   tools: "",
   bands: "",
 };
@@ -62,6 +65,9 @@ export default function Masterfile() {
         uptime: data.uptime || f.uptime,
         downtime: data.downtime || f.downtime,
         failures: data.failures ?? f.failures,
+        mtbf: data.mtbf || f.mtbf,
+        mttr: data.mttr || f.mttr,
+        efficiency: data.efficiency ?? f.efficiency,
         tools: tools ? tools.value : f.tools,
         bands: bands ? bands.value : f.bands,
       }));
@@ -87,9 +93,12 @@ export default function Masterfile() {
       const { data } = await api.post("/equipment/readings", {
         equipment_id: form.equipment_id.trim(),
         equipment_name: form.equipment_name.trim(),
-        uptime: form.uptime,
-        downtime: form.downtime,
+        uptime: form.uptime || "00:00:00",
+        downtime: form.downtime || "00:00:00",
         failures: Number(form.failures) || 0,
+        mtbf: form.mtbf || "",
+        mttr: form.mttr || "",
+        efficiency: form.efficiency === "" ? null : Number(form.efficiency),
         consumables,
       });
       toast.success(`Saved — status ${data.status}`);
@@ -205,10 +214,12 @@ export default function Masterfile() {
           <div className="grid grid-cols-2 gap-4">
             {field("equipment_id", "Equipment ID *")}
             {field("equipment_name", "Equipment name")}
-            {field("uptime", "Uptime (HH:MM:SS)")}
+            {field("uptime", "Uptime / Running (HH:MM:SS)")}
             {field("downtime", "Downtime (HH:MM:SS)")}
-            {field("failures", "Failures (from HMI)", { type: "number", min: 0 })}
-            <div />
+            {field("mtbf", "MTBF (HH:MM:SS)")}
+            {field("mttr", "MTTR (HH:MM:SS)")}
+            {field("efficiency", "Efficiency (%)", { type: "number", step: "0.1" })}
+            {field("failures", "Nr. events / failures", { type: "number", min: 0 })}
             {field("tools", "Consumable · Tools")}
             {field("bands", "Consumable · Bands")}
           </div>
