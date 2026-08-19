@@ -27,11 +27,22 @@ or the existing `compare_parameters`. Keep OCR lightweight.
 Set in `equipment_service.DEFAULT_THRESHOLDS` (max_mttr_seconds=120, min_mtbf_seconds=2700, min_efficiency=70).
 
 ## HMI one-shot reader (real BPA / PanelView 'Statistics' screen)
-`ocr_service.extract_hmi_report` reads MTBF, MTTR, Running(uptime)+% directly off the screen
-(single OCR pass, cx-windowed row parsing, reconstructs split times like `12:47`+`：52`,
-digit→letter fuzzy label match). Downtime = Last reset − Running. Efficiency = Running %.
-`POST /api/equipment/analyze` returns the auto-filled reading + computed status.
-Operator only types the equipment name/ID; everything else is read from one photo.
+`ocr_service.extract_hmi_report` reads MTBF, MTTR, Running(uptime), Production, Starving(No products),
+Last reset and the Shift counters (Bags=Products, Cases) directly off the screen (single OCR pass,
+cx-windowed row parsing, reconstructs split times like `12:47`+`：52`, digit→letter fuzzy label match).
+Downtime = Last reset − Running.
+Efficiency = (Duration Production + Duration Starving) / Duration Last reset  — computed from durations,
+NOT read from the on-screen % values.
+`POST /api/equipment/analyze` returns the auto-filled reading (uptime, downtime, mtbf, mttr, efficiency,
+failures, bags, cases) + computed status. Tools/Bands consumables removed.
+
+## Recipe verification by photo (page-name check) — Part B
+`ocr_service.extract_page_name` reads the HMI breadcrumb (anchored on 'Process'); the rightmost segment
+is the page (e.g. 'Indexingbelt', 'Tool'), plus the recipe from the top bar.
+`POST /api/pages/{page_id}/verify-photo`: if the photo's page name != the app page name -> returns
+{match:false, message:"switch the equipment to '<expected>' page ..."}. If it matches -> runs the
+existing `compare_parameters` (unchanged) and returns pass/fail per parameter.
+Frontend VerifyPage upload button now uses this endpoint and shows a wrong-page warning banner.
 
 ## Backlog / next
 - P1: Apply the user's exact "OK" validation rule once provided.

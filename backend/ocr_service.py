@@ -332,17 +332,17 @@ def extract_timestamps(image_bytes: bytes):
 # NOTE: downtime keys are time-qualified ("timp...") so "Nr Opriri" (a stop COUNT)
 # is classified as a failure, while "Timp Oprire" (stop TIME) is downtime.
 _HMI_FIELD_KEYWORDS = {
-    "mtbf":     ["mtbf"],
-    "mttr":     ["mttr"],
-    "uptime":   ["durationrunning", "running", "uptime", "runtime", "workingtime",
-                 "timpfunctionare", "timpfunc", "functionare", "timpdelucru"],
-    "total":    ["lastreset", "durationlastreset", "sincereset", "timptotal"],
-    "downtime": ["downtime", "stoptime", "timpoprire", "timpopriri", "timpstop",
-                 "timpstationare", "timpnefunctionare", "nefunctionare"],
-    "failures": ["failures", "faults", "stops", "defecte", "avarii", "erori",
-                 "nropriri", "numaropriri", "nrdefecte", "nrstop", "nrerori"],
-    "tools":    ["tools", "scule", "unelte", "cutit", "cutite", "cutter"],
-    "bands":    ["bands", "band", "benzi", "banda", "curea", "curele", "belt", "belts"],
+    "mtbf":       ["mtbf"],
+    "mttr":       ["mttr"],
+    "production": ["durationproduction", "production", "productie"],
+    "starving":   ["starving", "durationnoproducts", "noproducts", "noproduct", "lipsaprodus"],
+    "uptime":     ["durationrunning", "running", "uptime", "runtime", "workingtime",
+                   "timpfunctionare", "timpfunc", "functionare", "timpdelucru"],
+    "total":      ["lastreset", "durationlastreset", "sincereset", "timptotal"],
+    "downtime":   ["downtime", "stoptime", "timpoprire", "timpopriri", "timpstop",
+                   "timpstationare", "timpnefunctionare", "nefunctionare"],
+    "failures":   ["failures", "faults", "stops", "defecte", "avarii", "erori",
+                   "nropriri", "numaropriri", "nrdefecte", "nrstop", "nrerori"],
 }
 
 # Digit -> most likely letter, used only for fuzzy LABEL keyword matching.
@@ -448,11 +448,12 @@ def extract_hmi_report(image_bytes: bytes) -> dict:
     report = {
         "uptime": "", "downtime": "", "mtbf": "", "mttr": "",
         "efficiency": None, "failures": 0,
-        "consumables": [], "timestamps": [], "fields": [],
+        "bags": None, "cases": None, "timestamps": [], "fields": [],
     }
 
     matched = set()
     uptime_seconds = total_seconds = None
+    production_seconds = starving_seconds = None
     events_number = None
 
     for d in dets:
@@ -484,9 +485,23 @@ def extract_hmi_report(image_bytes: bytes) -> dict:
             matched.add(field)
             report["uptime"] = ts["time"]
             uptime_seconds = ts["seconds"]
-            if pct is not None:
-                report["efficiency"] = pct
             report["fields"].append({"field": "uptime", "label": d["text"], "value": ts["time"]})
+
+        elif field == "production":
+            ts = _reconstruct_time(time_toks)
+            if not ts:
+                continue
+            matched.add(field)
+            production_seconds = ts["seconds"]
+            report["fields"].append({"field": "production", "label": d["text"], "value": ts["time"]})
+
+        elif field == "starving":
+            ts = _reconstruct_time(time_toks)
+            if not ts:
+                continue
+            matched.add(field)
+            starving_seconds = ts["seconds"]
+            report["fields"].append({"field": "starving", "label": d["text"], "value": ts["time"]})
 
         elif field == "total":
             ts = _reconstruct_time(time_toks)
@@ -504,16 +519,6 @@ def extract_hmi_report(image_bytes: bytes) -> dict:
             report["downtime"] = ts["time"]
             report["fields"].append({"field": "downtime", "label": d["text"], "value": ts["time"]})
 
-        elif field in ("tools", "bands"):
-            val = next((_extract_int(t["text"]) for t in toks
-                        if _extract_int(t["text"]) is not None), None)
-            if val is None:
-                continue
-            matched.add(field)
-            report["consumables"].append(
-                {"name": "Tools" if field == "tools" else "Bands", "value": str(val)})
-            report["fields"].append({"field": field, "label": d["text"], "value": val})
-
         elif field == "failures":
             val = next((_extract_int(t["text"]) for t in toks
                         if _extract_int(t["text"]) is not None), None)
@@ -521,6 +526,17 @@ def extract_hmi_report(image_bytes: bytes) -> dict:
                 matched.add(field)
                 report["failures"] = val
                 report["fields"].append({"field": "failures", "label": d["text"], "value": val})
+
+    # Efficiency = (Duration Production + Duration Starving) / Duration Last reset.
+    # We compute it from durations and deliberately do NOT read the on-screen % values.
+    if total_seconds and (production_seconds is not None or starving_seconds is not None):
+        good = (production_seconds or 0) + (starving_seconds or 0)
+        report["efficiency"] = round(good / total_seconds * 100.0, 2)
+
+    # Bags & Cases from the "Shift" counters block.
+    bags, cases = _read_shift_counts(dets)
+    report["bags"] = bags
+    report["cases"] = cases
 
     # Downtime fallback = total (since reset) - running uptime.
     if not report["downtime"] and total_seconds is not None and uptime_seconds is not None:
@@ -553,3 +569,69 @@ def extract_hmi_report(image_bytes: bytes) -> dict:
             report["downtime"] = report["timestamps"][1]["time"]
 
     return report
+
+
+
+# ============================================================================
+# Shift counters (Bags & Cases) and breadcrumb page-name reader
+# ============================================================================
+def _read_shift_counts(dets):
+    """Read Bags (Products) and Cases from the 'Shift' block on the left."""
+    shift = next((d for d in dets if _normalize_name(d["text"]) == "shift"), None)
+    if not shift:
+        return None, None
+
+    def count_for(word):
+        cands = [d for d in dets
+                 if _normalize_name(d["text"]) == word
+                 and d["cx"] < 550 and d["cy"] > shift["cy"]]
+        if not cands:
+            return None
+        label = min(cands, key=lambda d: d["cy"])  # first matching row below "Shift"
+        for t in _row_value_tokens(label, dets):
+            n = _extract_int(t["text"])
+            if n is not None:
+                return n
+        return None
+
+    return count_for("products"), count_for("cases")
+
+
+def _extract_recipe(dets):
+    for d in dets:
+        txt = str(d["text"])
+        low = txt.lower().replace(" ", "")
+        if low.startswith("recipe:"):
+            return txt.split(":", 1)[1].strip()
+    return ""
+
+
+def extract_page_name(image_bytes: bytes) -> dict:
+    """
+    Read the HMI breadcrumb (menu path) to know which page the photo shows.
+    Returns {"page_name": <last segment>, "path": [segments...], "recipe": <str>}.
+    """
+    dets = _raw_detections(image_bytes)
+
+    anchor = next((d for d in dets if _normalize_name(d["text"]) == "process"), None)
+    if anchor is None:
+        tabs = [d for d in dets if _normalize_name(d["text"]) in ("parameters", "information", "manual")]
+        if tabs:
+            tab_cy = min(t["cy"] for t in tabs)
+            above = [d for d in dets if d["cy"] < tab_cy - 5 and d["cy"] > 90]
+            if above:
+                top = max(d["cy"] for d in above)
+                anchor = next((d for d in above if abs(d["cy"] - top) <= 20), None)
+
+    if anchor is None:
+        return {"page_name": "", "path": [], "recipe": _extract_recipe(dets)}
+
+    row = [d for d in dets if abs(d["cy"] - anchor["cy"]) <= 20]
+    row.sort(key=lambda d: d["cx"])
+    segs = [re.sub(r"^[>\s]+", "", d["text"]).strip() for d in row]
+    segs = [s for s in segs if s]
+    return {
+        "page_name": segs[-1] if segs else "",
+        "path": segs,
+        "recipe": _extract_recipe(dets),
+    }

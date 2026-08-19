@@ -190,7 +190,7 @@ def build_masterfile(equipments) -> bytes:
         # Row 2 — sub headers for the three pairs of columns.
         _set(ws, 2, c0 + 0, "Parametru / Metric", bold=True, fill=_SUB_FILL, align=_CENTER)
         _set(ws, 2, c0 + 1, "Valoare", bold=True, fill=_SUB_FILL, align=_CENTER)
-        _set(ws, 2, c0 + 2, "Consumabil", bold=True, fill=_SUB_FILL, align=_CENTER)
+        _set(ws, 2, c0 + 2, "Producție", bold=True, fill=_SUB_FILL, align=_CENTER)
         _set(ws, 2, c0 + 3, "Cant.", bold=True, fill=_SUB_FILL, align=_CENTER)
         _set(ws, 2, c0 + 4, "Status", bold=True, fill=_SUB_FILL, align=_CENTER)
         _set(ws, 2, c0 + 5, "OK?", bold=True, fill=_SUB_FILL, align=_CENTER)

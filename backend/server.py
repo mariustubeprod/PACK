@@ -18,7 +18,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 
 from auth import auth_router, init_auth, seed_admin, get_current_user, hash_password
-from ocr_service import run_ocr_on_bytes, run_ocr_structured, compare_parameters, extract_timestamps, parse_timestamp, extract_hmi_report
+from ocr_service import run_ocr_on_bytes, run_ocr_structured, compare_parameters, extract_timestamps, parse_timestamp, extract_hmi_report, extract_page_name, _normalize_name
 from equipment_service import compute_metrics, build_masterfile, to_seconds
 
 mongo_url = os.environ["MONGO_URL"]
@@ -549,7 +549,8 @@ class EquipmentReadingCreate(BaseModel):
     mtbf: Optional[str] = ""
     mttr: Optional[str] = ""
     efficiency: Optional[float] = None
-    consumables: List[ConsumableItem] = []
+    bags: Optional[int] = None
+    cases: Optional[int] = None
 
 
 # ---------- STEP 1: Strict timestamp OCR endpoint ----------
@@ -595,11 +596,53 @@ async def analyze_hmi(
         "mttr": report["mttr"],
         "efficiency": report["efficiency"],
         "failures": report["failures"],
-        "consumables": report["consumables"],
+        "bags": report["bags"],
+        "cases": report["cases"],
         "timestamps": report["timestamps"],
         "fields": report["fields"],
         "metrics": metrics,
     }
+
+
+# ---------- Recipe verification by PHOTO (with page-name check) ----------
+@api_router.post("/pages/{page_id}/verify-photo")
+async def verify_page_photo(page_id: str, file: UploadFile = File(...),
+                            user: dict = Depends(get_current_user)):
+    page = await get_page_or_404(page_id, user)
+    params = await db.parameters.find({"page_id": page_id}, {"_id": 0}).sort("created_at", 1).to_list(1000)
+
+    image_bytes = await file.read()
+    try:
+        info = extract_page_name(image_bytes)
+    except Exception as e:
+        logger.exception("Page-name OCR failed")
+        raise HTTPException(status_code=500, detail=f"OCR failed: {str(e)}")
+
+    detected = info.get("page_name", "")
+    expected = page["name"]
+    if detected and _normalize_name(detected) != _normalize_name(expected):
+        return {
+            "match": False,
+            "detected_page": detected,
+            "expected_page": expected,
+            "path": info.get("path", []),
+            "recipe": info.get("recipe", ""),
+            "message": (f"Wrong page on the equipment: the photo shows '{detected}', "
+                        f"but you are verifying '{expected}'. Please switch the equipment "
+                        f"to the '{expected}' page and take the photo again."),
+        }
+
+    try:
+        lines = run_ocr_on_bytes(image_bytes)
+    except Exception as e:
+        logger.exception("OCR failed")
+        raise HTTPException(status_code=500, detail=f"OCR failed: {str(e)}")
+    outcome = compare_parameters(lines, params)
+    outcome["match"] = True
+    outcome["detected_page"] = detected
+    outcome["expected_page"] = expected
+    outcome["recipe"] = info.get("recipe", "")
+    return outcome
 
 
 # ---------- STEP 2: Equipment readings + computed metrics ----------
@@ -616,7 +659,8 @@ async def create_equipment_reading(data: EquipmentReadingCreate, user: dict = De
         "user_id": user["id"],
         "raw_uptime": data.uptime,
         "raw_downtime": data.downtime,
-        "consumables": [c.model_dump() for c in data.consumables],
+        "bags": data.bags,
+        "cases": data.cases,
         "metrics": metrics,
         "status": metrics["status"],
         "created_at": now_iso(),
@@ -655,7 +699,10 @@ async def download_masterfile(user: dict = Depends(get_current_user)):
             "equipment_id": r["equipment_id"],
             "equipment_name": r.get("equipment_name") or r["equipment_id"],
             "metrics": r.get("metrics", {}),
-            "consumables": r.get("consumables", []),
+            "consumables": [c for c in [
+                {"name": "Bags", "value": str(r["bags"])} if r.get("bags") is not None else None,
+                {"name": "Cases", "value": str(r["cases"])} if r.get("cases") is not None else None,
+            ] if c],
         }
         for r in latest.values()
     ]

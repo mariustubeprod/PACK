@@ -109,12 +109,13 @@ export default function VerifyPage() {
     try {
       const fd = new FormData();
       fd.append("file", file);
-      const { data } = await api.post(`/pages/${pageId}/verify`, fd, {
+      const { data } = await api.post(`/pages/${pageId}/verify-photo`, fd, {
         headers: { "Content-Type": "multipart/form-data" },
       });
-      
-      if (data.early_fail) {
-        data.error_messages.forEach(msg => toast.error(msg, { duration: 6000 }));
+
+      if (data.match === false) {
+        setResult(data);
+        toast.error(data.message, { duration: 8000 });
         return;
       }
 
@@ -245,6 +246,18 @@ export default function VerifyPage() {
           {!result ? (
             <div className="border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
               Run a cross-check to see matches for {page.parameters.length} stored parameter(s).
+            </div>
+          ) : result.match === false ? (
+            <div data-testid="wrong-page-warning" className="border border-amber-400/50 bg-amber-400/10 p-6 space-y-3">
+              <div className="text-amber-400 font-bold uppercase tracking-widest text-xs">Wrong page on equipment</div>
+              <p className="text-sm text-foreground">{result.message}</p>
+              <div className="font-mono text-xs text-muted-foreground">
+                detected: <span className="text-amber-400">{result.detected_page || "—"}</span>
+                {"  ·  "}expected: <span className="text-foreground">{result.expected_page}</span>
+              </div>
+              {result.path?.length > 0 && (
+                <div className="font-mono text-[11px] text-muted-foreground">path: {result.path.join(" › ")}</div>
+              )}
             </div>
           ) : result.total === 0 ? (
             <div className="border border-dashed border-border p-10 text-center text-sm text-muted-foreground">

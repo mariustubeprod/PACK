@@ -16,8 +16,8 @@ const empty = {
   mtbf: "",
   mttr: "",
   efficiency: "",
-  tools: "",
-  bands: "",
+  bags: "",
+  cases: "",
 };
 
 export default function Masterfile() {
@@ -58,8 +58,6 @@ export default function Masterfile() {
         headers: { "Content-Type": "multipart/form-data" },
       });
       setTimestamps(data.timestamps || []);
-      const tools = (data.consumables || []).find((c) => c.name === "Tools");
-      const bands = (data.consumables || []).find((c) => c.name === "Bands");
       setForm((f) => ({
         ...f,
         uptime: data.uptime || f.uptime,
@@ -68,8 +66,8 @@ export default function Masterfile() {
         mtbf: data.mtbf || f.mtbf,
         mttr: data.mttr || f.mttr,
         efficiency: data.efficiency ?? f.efficiency,
-        tools: tools ? tools.value : f.tools,
-        bands: bands ? bands.value : f.bands,
+        bags: data.bags ?? f.bags,
+        cases: data.cases ?? f.cases,
       }));
       toast.success(`HMI read — status ${data.metrics?.status || "?"}. Review & save.`);
     } catch {
@@ -87,9 +85,6 @@ export default function Masterfile() {
     }
     setSaving(true);
     try {
-      const consumables = [];
-      if (form.tools) consumables.push({ name: "Tools", value: String(form.tools) });
-      if (form.bands) consumables.push({ name: "Bands", value: String(form.bands) });
       const { data } = await api.post("/equipment/readings", {
         equipment_id: form.equipment_id.trim(),
         equipment_name: form.equipment_name.trim(),
@@ -99,7 +94,8 @@ export default function Masterfile() {
         mtbf: form.mtbf || "",
         mttr: form.mttr || "",
         efficiency: form.efficiency === "" ? null : Number(form.efficiency),
-        consumables,
+        bags: form.bags === "" ? null : Number(form.bags),
+        cases: form.cases === "" ? null : Number(form.cases),
       });
       toast.success(`Saved — status ${data.status}`);
       setForm(empty);
@@ -220,8 +216,8 @@ export default function Masterfile() {
             {field("mttr", "MTTR (HH:MM:SS)")}
             {field("efficiency", "Efficiency (%)", { type: "number", step: "0.1" })}
             {field("failures", "Nr. events / failures", { type: "number", min: 0 })}
-            {field("tools", "Consumable · Tools")}
-            {field("bands", "Consumable · Bands")}
+            {field("bags", "Bags (count)", { type: "number", min: 0 })}
+            {field("cases", "Cases (count)", { type: "number", min: 0 })}
           </div>
 
           <Button data-testid="save-reading-btn" onClick={save} disabled={saving} className="w-full gap-2">
@@ -268,13 +264,18 @@ export default function Masterfile() {
                     <Metric label="MTTR" value={r.metrics?.mttr} />
                     <Metric label="Efficiency" value={`${r.metrics?.efficiency}%`} />
                   </div>
-                  {r.consumables?.length > 0 && (
+                  {(r.bags != null || r.cases != null) && (
                     <div className="flex gap-2 flex-wrap pt-1">
-                      {r.consumables.map((c, i) => (
-                        <span key={i} className="text-[11px] px-2 py-0.5 border border-border text-muted-foreground">
-                          {c.name}: {c.value}
+                      {r.bags != null && (
+                        <span className="text-[11px] px-2 py-0.5 border border-border text-muted-foreground">
+                          Bags: {r.bags}
                         </span>
-                      ))}
+                      )}
+                      {r.cases != null && (
+                        <span className="text-[11px] px-2 py-0.5 border border-border text-muted-foreground">
+                          Cases: {r.cases}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
